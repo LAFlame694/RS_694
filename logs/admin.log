@@ -1,0 +1,5 @@
+2026-12-03 13:08:16,223 | INFO | admin | ADMIN CREATE | user=Admin | model=Tenant | id=1
+2026-12-03 13:08:37,625 | INFO | admin | ADMIN CREATE | user=Admin | model=Property | id=1
+2026-12-03 13:09:19,964 | INFO | admin | ADMIN CREATE | user=Admin | model=Unit | id=1
+2026-12-03 13:10:05,322 | INFO | admin | ADMIN CREATE | user=Admin | model=Tenancy | id=1
+2026-12-03 13:12:09,135 | INFO | admin | ADMIN CREATE | user=Admin | model=RecurringCharge | id=1

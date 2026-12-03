@@ -32,3 +32,21 @@
 2026-11-24 23:10:37,977 | INFO | billing | Invoice created | Tenant Name=Moises Caicedo | invoice=12 | tenancy=1 | status=DRAFT
 2026-11-24 23:11:01,715 | INFO | billing | ======= Deleting DRAFT invoice =======
 2026-11-24 23:11:01,787 | INFO | billing | Draft invoice deleted |Tenant Name=Moises Caicedo | invoice_id=12 | invoice_number=INV-2026-0012 | deleted_by=3
+2026-11-24 23:30:58,375 | INFO | billing | Manual monthly billing initiated | Triggered by: Landlord1 (LANDLORD) | Role: LANDLORD
+2026-11-24 23:30:58,377 | INFO | billing | === Monthly billing job STARTED ===
+2026-11-24 23:30:58,380 | INFO | billing | Billing date: 2026-11-24
+2026-11-24 23:30:58,380 | INFO | billing | Generating RENT invoices for period 2026-11-01 to 2026-11-30
+2026-11-24 23:30:58,386 | INFO | billing | Found 3 active tenancies for rent billing
+2026-11-24 23:30:58,415 | INFO | billing | Invoice already exists for tenancy 1, category RENT
+2026-11-24 23:30:58,427 | INFO | billing | Invoice already exists for tenancy 2, category RENT
+2026-11-24 23:30:58,469 | INFO | billing | Invoice already exists for tenancy 3, category RENT
+2026-11-24 23:30:58,481 | INFO | billing | Starting recurring charge billing
+2026-11-24 23:30:58,496 | INFO | billing | Found 0 active recurring charges
+2026-11-24 23:30:58,501 | INFO | billing | Monthly billing completed | Rent: 0 | Recurring: 0 | Total: 0
+2026-11-24 23:30:58,502 | INFO | billing | === Monthly billing job COMPLETED ===
+2026-11-24 23:30:58,510 | INFO | billing | Manual monthly billing completed | Triggered by: Landlord1 (LANDLORD) | Role: LANDLORD
+2026-12-03 13:19:33,263 | INFO | billing | ======= Invoice creation started =======
+2026-12-03 13:19:33,311 | INFO | billing | Invoice created | invoice=1 | tenancy=1 | line_items=2 | total=800.00 | status=DRAFT
+2026-12-03 13:19:33,313 | INFO | billing | Draft invoice created | invoice=1 | No ledger charge recorded
+2026-12-03 13:19:33,319 | INFO | billing | Invoice creation completed | invoice=1 | status=DRAFT | total=800.00
+2026-12-03 13:19:33,320 | INFO | billing | ======= Invoice creation completed successfully =======

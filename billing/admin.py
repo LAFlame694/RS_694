@@ -1,8 +1,30 @@
 from django.contrib import admin
-from .models import Invoice, Meter, MeterReading, RecurringCharge, InvoiceSequence
+from .models import (
+    Invoice, 
+    Meter, 
+    MeterReading, 
+    RecurringCharge, 
+    InvoiceSequence,
+    InvoiceLineItem,
+)
 from core.admin_mixins import LandlordFilteredAdmin
 
 # Register your models here.
+@admin.register(InvoiceLineItem)
+class InvoiceLineItemAdmin(LandlordFilteredAdmin):
+    landlord_lookup = "invoice__tenancy__unit__property__landlord"
+
+    list_display = (
+        "invoice",
+        "description",
+        "quantity",
+        "unit_price",
+        "amount",
+        "recurring_charge",
+        "created_at",
+    )
+    list_filter = ("invoice__category",)
+
 @admin.register(Invoice)
 class InvoiceAdmin(LandlordFilteredAdmin):
     

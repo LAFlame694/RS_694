@@ -1,4 +1,5 @@
 from django.db import models, transaction
+from django.db.models import Q
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
@@ -17,6 +18,120 @@ from .choices import (
 )
 from tenants.models import Tenancy
 from .utils import get_previous_month_period
+
+class InvoiceLineItem(models.Model):
+
+    invoice = models.ForeignKey(
+        "Invoice",
+        on_delete=models.CASCADE,
+        related_name="line_items"
+    )
+
+    description = models.CharField(
+        max_length=255
+    )
+
+    quantity = models.DecimalField(
+        max_digits=12,
+        decimal_places=3,
+        default=Decimal("1.000")
+    )
+
+    unit_price = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+    )
+
+    amount = models.DecimalField(
+        max_digits=14,
+        decimal_places=2,
+        editable=False,
+        default=Decimal("0.00")
+    )
+
+    recurring_charge = models.ForeignKey(
+        "RecurringCharge",
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["id"]
+
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(quantity__gt=0),
+                name="invoice_item_quantity_positive"
+            ),
+
+            models.CheckConstraint(
+                condition=Q(unit_price__gte=0),
+                name="invoice_item_unit_price_non_negative"
+            ),
+
+            models.CheckConstraint(
+                condition=Q(amount__gte=0),
+                name="invoice_item_amount_positive"
+            ),
+
+            models.UniqueConstraint(
+                fields=["invoice", "recurring_charge"],
+                condition=Q(recurring_charge__isnull=False),
+                name="unique_recurring_charge_per_invoice"
+            )
+        ]
+
+    
+    def clean(self):
+        super().clean()
+
+        if self.quantity is not None and self.quantity <= 0:
+            raise ValidationError({
+                "quantity": "Quantity must be greater than zero."
+            })
+
+        if self.unit_price is not None and self.unit_price < 0:
+            raise ValidationError({
+                "unit_price": "Unit price cannot be negative."
+            })
+
+
+    def save(self, *args, **kwargs):
+        if self.quantity is None or self.unit_price is None:
+            raise ValidationError(
+                "Quantity and unit price are required."
+            )
+
+        calculated_amount = (
+            self.quantity * self.unit_price
+        ).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP
+        )
+
+        if calculated_amount <= Decimal("0.00"):
+            raise ValidationError(
+                "Line item amount must be greater than zero."
+            )
+
+        self.amount = calculated_amount
+
+        update_fields = kwargs.get("update_fields")
+
+        if update_fields is not None:
+            kwargs["update_fields"] = set(update_fields) | {"amount"}
+
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return (
+            f"{self.description} - "
+            f"{self.amount} "
+            f"(Invoice {self.invoice.invoice_number})"
+        )
 
 # Create your models here.
 class InvoiceSequence(models.Model):

@@ -1,5 +1,5 @@
 import logging 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from django.db.models import F, Q, Count, Sum
 from django.utils import timezone
@@ -7,7 +7,7 @@ from django.db import transaction, IntegrityError
 from django.core.exceptions import ValidationError
 
 from billing.choices import InvoiceCategory, InvoiceStatus, InvoicePaymentStatus
-from billing.models import Invoice
+from billing.models import Invoice, InvoiceLineItem
 from finance.models import LedgerEntry
 from finance.choices import LedgerEntryType, LedgerEntryCategory, SourceChoices
 from finance.services.credit_service import apply_available_credit_to_invoices
@@ -338,7 +338,7 @@ def create_invoice_service(
     *,
     tenancy,
     category,
-    amount, 
+    line_items,
     due_date,
     created_by,
     status=InvoiceStatus.DRAFT,
@@ -348,43 +348,39 @@ def create_invoice_service(
     notes="",
 ):
     """
-    Create an invoice.
 
-    DRAFT invoices do not create charge ledger entries.
-    ISSUED invoices create a charge ledger entry and then 
-    apply available credit.
+    DRAFT:
+        Creates the invoice and its line items without
+        creating a ledger charge.
+
+    ISSUED:
+        Creates the invoice and its line items, records
+        one ledger charge for the invoice total, and
+        applies available credit.
+
     """
 
-    logger.info(
-        "======= Invoice creation started ======= "
-    )
+    logger.info("======= Invoice creation started =======")
 
     if issue_date is None:
         issue_date = timezone.localdate()
 
-    # validate invoice status
+    # Validate invoice status.
     if status not in {
         InvoiceStatus.DRAFT,
         InvoiceStatus.ISSUED,
     }:
-
         raise ValidationError(
             "An invoice can only be created as a draft or issued."
         )
 
-    # validate invoice amount.
-    if amount is None or amount <= Decimal("0.00"):
-        raise ValidationError(
-            "Invoice amount must be greater than zero."
-        )
-
-    # validate invoice category
+    # Validate invoice category.
     if category not in InvoiceCategory.values:
         raise ValidationError(
             f"Invalid invoice category: {category}"
         )
 
-    # validate dates.
+    # Validate dates.
     if due_date < issue_date:
         raise ValidationError(
             "The due date cannot be earlier than the issue date."
@@ -396,12 +392,21 @@ def create_invoice_service(
         and billing_period_start > billing_period_end
     ):
         raise ValidationError(
-            "The billing period start date cannot be later than the end date."
+            "The billing period start date cannot be later "
+            "than the end date."
         )
+
+    # An invoice must have at least one line item.
+    if not line_items:
+        raise ValidationError(
+            "An invoice must contain at least one line item."
+        )
+
+    tenancy_property = tenancy.unit.property
 
     ledger_account = tenancy.ledger_account
 
-    # create the invoice.
+    # Create the invoice first with a temporary zero total.
     invoice = Invoice.objects.create(
         tenancy=tenancy,
         ledger_account=ledger_account,
@@ -410,63 +415,161 @@ def create_invoice_service(
         due_date=due_date,
         billing_period_start=billing_period_start,
         billing_period_end=billing_period_end,
-        total_amount=amount,
+        total_amount=Decimal("0.00"),
         status=status,
         created_by=created_by,
-        notes=notes
+        notes=notes,
     )
 
+    invoice_total = Decimal("0.00")
+
+    for item_data in line_items:
+
+        description = item_data.get("description")
+        quantity = item_data.get(
+            "quantity",
+            Decimal("1.000")
+        )
+        unit_price = item_data.get("unit_price")
+        recurring_charge = item_data.get("recurring_charge")
+
+        # Validate required fields.
+        if not description or not description.strip():
+            raise ValidationError(
+                "Every invoice line item must have a description."
+            )
+
+        if unit_price is None:
+            raise ValidationError(
+                f"Unit price is required for: {description}"
+            )
+
+        # Convert numeric values safely to Decimal.
+        try:
+            quantity = Decimal(str(quantity))
+            unit_price = Decimal(str(unit_price))
+
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValidationError(
+                f"Invalid quantity or unit price for: {description}"
+            )
+
+        # Validate source recurring charge, when provided.
+        if recurring_charge is not None:
+
+            if recurring_charge.property_id != tenancy_property.id:
+                raise ValidationError(
+                    "The recurring charge does not belong "
+                    "to the tenancy's property."
+                )
+
+            if recurring_charge.category != category:
+                raise ValidationError(
+                    "The recurring charge category does not "
+                    "match the invoice category."
+                )
+
+        # Calculate the historical line amount.
+        amount = (
+            quantity * unit_price
+        ).quantize(
+            Decimal("0.01"),
+            rounding=ROUND_HALF_UP
+        )
+
+        line_item = InvoiceLineItem(
+            invoice=invoice,
+            description=description.strip(),
+            quantity=quantity,
+            unit_price=unit_price,
+            amount=amount,
+            recurring_charge=recurring_charge,
+        )
+
+        # Run model validation before saving.
+        line_item.full_clean()
+        line_item.save()
+
+        invoice_total += line_item.amount
+
+    # Ensure the final invoice total is valid.
+    invoice_total = invoice_total.quantize(
+        Decimal("0.01"),
+        rounding=ROUND_HALF_UP
+    )
+
+    if invoice_total <= Decimal("0.00"):
+        raise ValidationError(
+            "Invoice total must be greater than zero."
+        )
+
+    # Store the calculated total on the invoice.
+    invoice.total_amount = invoice_total
+    invoice.save(update_fields=["total_amount"])
+
     logger.info(
-        "Invoice created | Tenant Name=%s | invoice=%s | tenancy=%s | status=%s",
-        invoice.tenancy.tenant,
+        "Invoice created | invoice=%s | tenancy=%s | "
+        "line_items=%s | total=%s | status=%s",
         invoice.id,
         tenancy.id,
-        invoice.status
+        invoice.line_items.count(),
+        invoice.total_amount,
+        invoice.status,
     )
 
-    # drafts must not create collectible charges.
+    
+    # Draft invoices do not create ledger charges.
     if invoice.status == InvoiceStatus.DRAFT:
-        return invoice
+        logger.info(
+            "Draft invoice created | invoice=%s | "
+            "No ledger charge recorded",
+            invoice.id,
+        )
 
-    # record the charge for an issued invoice.
-    LedgerEntry.objects.create(
-        ledger_account=ledger_account,
-        invoice=invoice,
-        entry_type=LedgerEntryType.CHARGE,
-        category=category,
-        amount=amount,
-        entry_date=issue_date,
-        description=(
-            f"{category} charge for "
-            f"{billing_period_start} - {billing_period_end}"
-        ),
-        created_by=created_by,
-    )
+    else:
+        # Record ONE charge for the complete invoice total.
+        LedgerEntry.objects.create(
+            ledger_account=ledger_account,
+            invoice=invoice,
+            entry_type=LedgerEntryType.CHARGE,
+            category=category,
+            amount=invoice.total_amount,
+            entry_date=issue_date,
+            description=(
+                f"{category} charge for "
+                f"{billing_period_start} - {billing_period_end}"
+            ),
+            created_by=created_by,
+        )
 
-    logger.info(
-        "Invoice charge recorded | Tenant Name=%s | invoice=%s | amount=%s",
-        invoice.tenancy.tenant,
-        invoice.id,
-        amount,
-    )
+        logger.info(
+            "Invoice charge recorded | invoice=%s | amount=%s",
+            invoice.id,
+            invoice.total_amount,
+        )
 
-    # apply available credit to eligible issued invoices.
+    # Apply available credit after invoice creation,
+    # regardless of whether the new invoice is a draft or issued.
     apply_available_credit_to_invoices(
         ledger_account=ledger_account,
         created_by=created_by,
-        entry_date=None
+        entry_date=issue_date,
     )
 
     logger.info(
-        "Invoice creation completed | invoice=%s",
+        "Invoice creation completed | invoice=%s | "
+        "status=%s | total=%s",
         invoice.id,
+        invoice.status,
+        invoice.total_amount,
     )
 
     logger.info(
-            "======= Invoice creation completed successfully ======= "
-        )
+        "======= Invoice creation completed successfully ======="
+    )
 
     return invoice
+
 
 @transaction.atomic
 def issue_invoice_service(*, invoice, issued_by, issue_date=None):
