@@ -19,7 +19,50 @@ from .choices import (
 from tenants.models import Tenancy
 from .utils import get_previous_month_period
 
+
+class InvoiceLineItemQuerySet(models.QuerySet):
+
+    def update(self, **kwargs):
+        raise ValidationError(
+            "Use invoice line item services to update line items."
+        )
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        raise ValidationError(
+            "Bulk updates of invoice line items are not permitted."
+        )
+
+    def bulk_create(self, objs, **kwargs):
+        raise ValidationError(
+            "Use invoice line item services to create line items."
+        )
+
+    def delete(self):
+        invoice_ids = self.order_by().values("invoice_id")
+
+        protected_invoices_exist = Invoice.objects.filter(
+            pk__in=invoice_ids
+        ).exclude(
+            status=InvoiceStatus.DRAFT
+        ).exists()
+
+        if protected_invoices_exist:
+            raise ValidationError(
+                "Line items belonging to issued or cancelled invoices "
+                "cannot be deleted."
+            )
+
+        return super().delete()
+
+
+InvoiceLineItemManager = models.Manager.from_queryset(
+    InvoiceLineItemQuerySet
+)
+
+
 class InvoiceLineItem(models.Model):
+
+    objects = InvoiceLineItemManager()
 
     invoice = models.ForeignKey(
         "Invoice",
@@ -73,7 +116,7 @@ class InvoiceLineItem(models.Model):
             ),
 
             models.CheckConstraint(
-                condition=Q(amount__gte=0),
+                condition=Q(amount__gt=0),
                 name="invoice_item_amount_positive"
             ),
 
@@ -98,33 +141,102 @@ class InvoiceLineItem(models.Model):
                 "unit_price": "Unit price cannot be negative."
             })
 
-
     def save(self, *args, **kwargs):
-        if self.quantity is None or self.unit_price is None:
-            raise ValidationError(
-                "Quantity and unit price are required."
+
+        using = kwargs.get("using") or self._state.db or "default"
+
+        with transaction.atomic(using=using):
+
+            # Prevent moving an existing line item to another invoice.
+            if self.pk:
+                old_invoice_id = (
+                    type(self).objects.using(using)
+                    .filter(pk=self.pk)
+                    .values_list("invoice_id", flat=True)
+                    .first()
+                )
+
+                if (
+                    old_invoice_id is not None
+                    and old_invoice_id != self.invoice_id
+                ):
+                    raise ValidationError(
+                        "A line item cannot be moved to another invoice."
+                    )
+
+            # Lock and retrieve the parent invoice.
+            parent_invoice = (
+                Invoice.objects.using(using)
+                .select_for_update()
+                .filter(pk=self.invoice_id)
+                .first()
             )
 
-        calculated_amount = (
-            self.quantity * self.unit_price
-        ).quantize(
-            Decimal("0.01"),
-            rounding=ROUND_HALF_UP
-        )
+            if parent_invoice is None:
+                raise ValidationError("The parent invoice does not exist.")
 
-        if calculated_amount <= Decimal("0.00"):
-            raise ValidationError(
-                "Line item amount must be greater than zero."
+            if parent_invoice.status != InvoiceStatus.DRAFT:
+                raise ValidationError(
+                    "Line items can only be created or modified "
+                    "on draft invoices."
+                )
+
+            # Validate required values.
+            if self.quantity is None or self.unit_price is None:
+                raise ValidationError(
+                    "Quantity and unit price are required."
+                )
+
+            # Calculate the line item amount.
+            calculated_amount = (
+                self.quantity * self.unit_price
+            ).quantize(
+                Decimal("0.01"),
+                rounding=ROUND_HALF_UP
             )
 
-        self.amount = calculated_amount
+            if calculated_amount <= Decimal("0.00"):
+                raise ValidationError(
+                    "Line item amount must be greater than zero."
+                )
 
-        update_fields = kwargs.get("update_fields")
+            self.amount = calculated_amount
 
-        if update_fields is not None:
-            kwargs["update_fields"] = set(update_fields) | {"amount"}
+            # Ensure amount is included in partial updates.
+            update_fields = kwargs.get("update_fields")
 
-        super().save(*args, **kwargs)
+            if update_fields is not None:
+                kwargs["update_fields"] = (
+                    set(update_fields) | {"amount"}
+                )
+
+            super().save(*args, **kwargs)
+
+    
+    def delete(self, *args, **kwargs):
+
+        using = kwargs.get("using") or self._state.db or "default"
+
+        with transaction.atomic(using=using):
+
+            parent_invoice = (
+                Invoice.objects.using(using)
+                .select_for_update()
+                .filter(pk=self.invoice_id)
+                .first()
+            )
+
+            if parent_invoice is None:
+                raise ValidationError("The parent invoice does not exist.")
+
+            if parent_invoice.status != InvoiceStatus.DRAFT:
+                raise ValidationError(
+                    "Line items belonging to issued or cancelled "
+                    "invoices cannot be deleted."
+                )
+
+            return super().delete(*args, **kwargs)
+
 
     def __str__(self):
         return (
@@ -427,65 +539,230 @@ class MeterReading(models.Model):
         return f"{self.meter} - {self.reading_date}"
  
 class RecurringCharge(models.Model):
+
+    class Scope(models.TextChoices):
+        PROPERTY = "PROPERTY", "Property-specific"
+        PORTFOLIO = "PORTFOLIO", "Portfolio-wide"
+
+    class TargetingMethod(models.TextChoices):
+        ALL_OCCUPIED = "ALL_OCCUPIED", "All occupied units"
+        UNIT_TYPES = "UNIT_TYPES", "Selected unit types"
+        INDIVIDUAL_UNITS = "INDIVIDUAL_UNITS", "Selected individual units"
+
+    class PricingMethod(models.TextChoices):
+        FIXED = "FIXED", "Fixed amount"
+        PER_UNIT_TYPE = "PER_UNIT_TYPE", "Amount per unit type"
+
     class Frequency(models.TextChoices):
         MONTHLY = "MONTHLY", "Monthly"
 
-    applies_to_unit_types = MultiSelectField(
-        choices=UnitType.choices,
-        help_text="Select applicable unit types"
+    landlord = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="recurring_charges",
     )
-    category = models.CharField(
-        choices=ReccuringChargeCategory.choices,
-        max_length=20
+
+    scope = models.CharField(
+        max_length=20,
+        choices=Scope.choices,
+        default=Scope.PROPERTY,
     )
 
     property = models.ForeignKey(
         Property,
-        on_delete=models.CASCADE,
-        related_name="recurring_charges"
+        on_delete=models.PROTECT,
+        related_name="recurring_charges",
+        null=True,
+        blank=True,
     )
 
-    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    targeting_method = models.CharField(
+        max_length=20,
+        choices=TargetingMethod.choices,
+    )
+
+    applies_to_unit_types = MultiSelectField(
+        choices=UnitType.choices,
+        blank=True,
+        help_text="Select applicable unit types.",
+    )
+
+    selected_units = models.ManyToManyField(
+        Unit,
+        related_name="recurring_charges",
+        blank=True,
+    )
+
+    pricing_method = models.CharField(
+        max_length=20,
+        choices=PricingMethod.choices,
+    )
+
+    category = models.CharField(
+        choices=ReccuringChargeCategory.choices,
+        max_length=20,
+    )
+
+    amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
 
     frequency = models.CharField(
-        max_length=20, 
-        choices=Frequency.choices, 
-        default=Frequency.MONTHLY
+        max_length=20,
+        choices=Frequency.choices,
+        default=Frequency.MONTHLY,
     )
+
     start_date = models.DateField()
     end_date = models.DateField(null=True, blank=True)
+
     day_of_month = models.PositiveSmallIntegerField(
-        help_text="Day of month to generate charge (1-31)"
+        help_text="Day of month to generate charge (1-31)."
     )
+
     last_generated_date = models.DateField(
-        null=True, 
+        null=True,
         blank=True,
-        help_text="Last Date this charge was generated"
+        help_text="Date this charge was most recently generated successfully.",
     )
+
     is_active = models.BooleanField(default=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
+
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
-        related_name="created_recurring_charges"
+        related_name="created_recurring_charges",
     )
 
     class Meta:
         ordering = ["-start_date"]
-    
+
     def clean(self):
-        # only validate if value is provided
+        super().clean()
+
+        errors = {}
+
+        # Validate day of month.
         if self.day_of_month is not None:
-            if self.day_of_month < 1 or self.day_of_month > 31:
-                raise ValidationError("Day of month must be between 1 and 31.")
-        
-        if self.end_date and self.end_date < self.start_date:
-            raise ValidationError("End date cannot be before start date.")
-        
-        if self.category == LedgerEntryCategory.RENT:
-            raise ValidationError("Rent should not be created as recurring charge")
-        
-        return super().clean()
+            if not 1 <= self.day_of_month <= 31:
+                errors["day_of_month"] = (
+                    "Day of month must be between 1 and 31."
+                )
+
+        # Validate date range.
+        if (
+            self.start_date
+            and self.end_date
+            and self.end_date < self.start_date
+        ):
+            errors["end_date"] = (
+                "End date cannot be before start date."
+            )
+
+        # Validate property and portfolio scope.
+        if self.scope == self.Scope.PROPERTY:
+            if not self.property:
+                errors["property"] = (
+                    "A property must be selected for property-specific charges."
+                )
+            elif (
+                self.landlord_id
+                and self.property.landlord_id != self.landlord_id
+            ):
+                errors["property"] = (
+                    "The selected property does not belong to this landlord."
+                )
+
+        elif self.scope == self.Scope.PORTFOLIO:
+            if self.property:
+                errors["property"] = (
+                    "Portfolio-wide charges must not be assigned to one property."
+                )
+
+        # Validate targeting configuration.
+        if self.targeting_method == self.TargetingMethod.ALL_OCCUPIED:
+            if self.applies_to_unit_types:
+                errors["applies_to_unit_types"] = (
+                    "Unit types should not be selected when targeting all occupied units."
+                )
+
+        elif self.targeting_method == self.TargetingMethod.UNIT_TYPES:
+            if not self.applies_to_unit_types:
+                errors["applies_to_unit_types"] = (
+                    "Select at least one unit type."
+                )
+
+        elif self.targeting_method == self.TargetingMethod.INDIVIDUAL_UNITS:
+            if self.applies_to_unit_types:
+                errors["applies_to_unit_types"] = (
+                    "Unit types should not be selected when targeting individual units."
+                )
+
+        # Validate pricing configuration.
+        if self.pricing_method == self.PricingMethod.FIXED:
+            if self.amount is None or self.amount <= 0:
+                errors["amount"] = (
+                    "A fixed amount greater than zero is required."
+                )
+
+        elif self.pricing_method == self.PricingMethod.PER_UNIT_TYPE:
+            if self.amount is not None:
+                errors["amount"] = (
+                    "Leave amount empty when using per-unit-type pricing."
+                )
+
+        # Validate selected units after the charge has been saved.
+        if (
+            self.pk
+            and self.targeting_method == self.TargetingMethod.INDIVIDUAL_UNITS
+        ):
+            if not self.selected_units.exists():
+                errors["selected_units"] = (
+                    "Select at least one individual unit."
+                )
+
+            else:
+                units = self.selected_units.select_related(
+                    "property"
+                )
+
+                for unit in units:
+                    if not unit.is_active:
+                        errors["selected_units"] = (
+                            "Inactive units cannot be selected."
+                        )
+                        break
+
+                    if self.scope == self.Scope.PROPERTY:
+                        if unit.property_id != self.property_id:
+                            errors["selected_units"] = (
+                                "All selected units must belong to the selected property."
+                            )
+                            break
+
+                    elif self.scope == self.Scope.PORTFOLIO:
+                        if unit.property.landlord_id != self.landlord_id:
+                            errors["selected_units"] = (
+                                "All selected units must belong to this landlord's portfolio."
+                            )
+                            break
+
+        elif (
+            self.pk
+            and self.targeting_method != self.TargetingMethod.INDIVIDUAL_UNITS
+            and self.selected_units.exists()
+        ):
+            errors["selected_units"] = (
+                "Selected units should only be used with individual-unit targeting."
+            )
+
+        if errors:
+            raise ValidationError(errors)
 
     def __str__(self):
-        return f"{self.category} - {self.amount}"
+        return f"{self.category} - {self.get_scope_display()}"

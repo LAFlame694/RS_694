@@ -74,20 +74,57 @@ class MeterReadingAdmin(LandlordFilteredAdmin):
     list_filter = ("status", "reading_date")
     search_fields = ("meter__meter_number",)
 
+
 @admin.register(RecurringCharge)
 class RecurringChargeAdmin(LandlordFilteredAdmin):
 
-    landlord_lookup = "property__landlord"
+    landlord_lookup = "landlord"
 
     list_display = (
-        "category",
+        "landlord",
+        "scope",
         "property",
+        "targeting_method",
         "applies_to_unit_types",
+        "display_selected_units",
+        "pricing_method",
+        "category",
         "amount",
+        "frequency",
         "start_date",
+        "end_date",
+        "day_of_month",
+        "last_generated_date",
+        "is_active",
+        "created_at",
+        "created_by",
+    )
+
+    list_filter = (
+        "scope",
+        "targeting_method",
+        "pricing_method",
+        "category",
         "is_active",
     )
-    list_filter = ("category", "applies_to_unit_types", "is_active",)
+
+    search_fields = (
+        "landlord__username",
+        "property__name",
+        "category",
+    )
+
+    @admin.display(description="Selected units")
+    def display_selected_units(self, obj):
+        units = obj.selected_units.all()
+
+        if not units.exists():
+            return "-"
+
+        return ", ".join(
+            str(unit) for unit in units
+        )
+
 
 # only system_admin should see this model
 @admin.register(InvoiceSequence)

@@ -572,16 +572,32 @@ def create_invoice_service(
 
 
 @transaction.atomic
-def issue_invoice_service(*, invoice, issued_by, issue_date=None):
+def issue_invoice_service(
+    *,
+    invoice,
+    issued_by,
+    issue_date=None
+):
+    """
+    Issue a draft invoice.
 
-    logger.info(
-        "======= Starting ISSUE invoice ======="
-    )
+    Before issuance:
+    - Verify that the invoice has line items.
+    - Verify that line-item amounts equal invoice.total_amount.
+    - Verify that no financial ledger entries already exist.
+
+    After validation:
+    - Change invoice status to ISSUED.
+    - Record one original ledger charge.
+    - Apply available credit.
+    """
+
+    logger.info("======= Starting ISSUE invoice =======")
 
     if issue_date is None:
         issue_date = timezone.localdate()
 
-    # lock the invoice row to prevent concurrent issuance
+    # Lock the invoice before processing it.
     try:
         invoice = Invoice.objects.select_for_update().get(
             pk=invoice.pk
@@ -590,25 +606,56 @@ def issue_invoice_service(*, invoice, issued_by, issue_date=None):
     except Invoice.DoesNotExist:
         raise ValidationError("Invoice does not exist.")
 
-    # only draft invoices can be issued.
+    # Only draft invoices can be issued.
     if invoice.status != InvoiceStatus.DRAFT:
         raise ValidationError(
             "Only draft invoices can be issued."
         )
 
-    # validate the amount
-    if invoice.total_amount <= Decimal("0.00"):
-        raise ValidationError(
-            "Cannot issue an invoice with an amount of zero or less."
-        )
-
-    # validate the due date against the actual issue date.
+    # Validate the invoice due date.
     if invoice.due_date < issue_date:
         raise ValidationError(
             "The due date cannot be earlier than the issue date."
         )
 
-    # a draft should not already have financial ledger entries
+    # Retrieve and lock the invoice line items.
+    line_items = InvoiceLineItem.objects.select_for_update().filter(
+        invoice=invoice
+    ).order_by("id")
+
+    # Every invoice must contain at least one line item.
+    if not line_items:
+        raise ValidationError(
+            "An invoice must have at least one line item before it can be issued."
+        )
+
+    # Calculate the total using the stored line-item amounts.
+    line_items_total = line_items.aggregate(
+        total=Sum("amount")
+    )["total"] or Decimal("0.00")
+
+    # Validate the invoice line items total.
+    if line_items_total <= Decimal("0.00"):
+        raise ValidationError(
+            "Invoice line items must have a total greater than zero."
+        )
+
+    # Ensure the line items and invoice total agree.
+    if line_items_total != invoice.total_amount:
+        logger.error(
+            "Invoice total mismatch | invoice=%s | "
+            "invoice_total=%s | line_items_total=%s",
+            invoice.id,
+            invoice.total_amount,
+            line_items_total,
+        )
+
+        raise ValidationError(
+            "Invoice total does not match the sum of its line items. "
+            "Review the invoice before issuing it."
+        )
+
+    # A draft should not already have financial ledger entries.
     existing_entries = LedgerEntry.objects.filter(
         invoice=invoice
     ).exists()
@@ -619,14 +666,15 @@ def issue_invoice_service(*, invoice, issued_by, issue_date=None):
             "Review its financial records before issuing it."
         )
 
-    # update the lifecycle status and actual issue date.
+    # Update the invoice lifecycle.
     invoice.status = InvoiceStatus.ISSUED
     invoice.issue_date = issue_date
+
     invoice.save(
         update_fields=["status", "issue_date"]
     )
 
-    # Record the original invoice charge.
+    # Record ONE original charge for the complete invoice.
     LedgerEntry.objects.create(
         ledger_account=invoice.ledger_account,
         invoice=invoice,
@@ -643,13 +691,16 @@ def issue_invoice_service(*, invoice, issued_by, issue_date=None):
     )
 
     logger.info(
-        "Invoice issued | Tenant Name=%s | invoice=%s | issued_by=%s",
+        "Invoice issued | Tenant=%s | invoice=%s | "
+        "total=%s | line_items=%s | issued_by=%s",
         invoice.tenancy.tenant,
         invoice.id,
+        invoice.total_amount,
+        line_items.count(),
         issued_by.id,
     )
 
-    # apply available credit after the invoice is issued.
+    # Apply available credit after issuing the invoice.
     apply_available_credit_to_invoices(
         ledger_account=invoice.ledger_account,
         created_by=issued_by,
@@ -661,9 +712,7 @@ def issue_invoice_service(*, invoice, issued_by, issue_date=None):
         invoice.id,
     )
 
-    logger.info(
-            "======= Ending ISSUE invoice ======= "
-        )
+    logger.info("======= Ending ISSUE invoice =======")
 
     return invoice
 
