@@ -1,12 +1,11 @@
 from django.db import models, transaction
-from django.db.models import Q
+from django.db.models import Q, F
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 from multiselectfield import MultiSelectField
 from decimal import Decimal, ROUND_HALF_UP
 
-from finance.choices import LedgerEntryCategory
 from properties.models import Unit, Property
 from properties.choices import UnitType
 from .choices import (
@@ -68,6 +67,11 @@ class InvoiceLineItem(models.Model):
         "Invoice",
         on_delete=models.CASCADE,
         related_name="line_items"
+    )
+
+    category = models.CharField(
+        max_length=20,
+        choices=InvoiceCategory.choices,
     )
 
     description = models.CharField(
@@ -254,42 +258,46 @@ class InvoiceSequence(models.Model):
         return f"{self.year} - {self.last_number}"
 
 class Invoice(models.Model):
+
     tenancy = models.ForeignKey(
         Tenancy,
         on_delete=models.PROTECT,
         related_name="invoices"
     )
+
     ledger_account = models.ForeignKey(
         "finance.LedgerAccount",
         on_delete=models.PROTECT,
         related_name="invoices"
     )
-    category = models.CharField(
-        max_length=20,
-        choices=InvoiceCategory.choices
-    )
+
     invoice_number = models.CharField(max_length=50, unique=True, blank=True)
     issue_date = models.DateField(default=timezone.now)
     due_date = models.DateField()
     billing_period_start = models.DateField(null=True, blank=True)
     billing_period_end = models.DateField(null=True, blank=True)
+
     total_amount = models.DecimalField(
         max_digits=14,
         decimal_places=2,
         default=0
     )
+
     amount_paid = models.DecimalField(
         max_digits=14,
         decimal_places=2,
         default=0
     )
+
     status = models.CharField(
         max_length=20,
         choices=InvoiceStatus.choices,
         default=InvoiceStatus.DRAFT
     )
+
     notes = models.TextField(blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
@@ -302,14 +310,13 @@ class Invoice(models.Model):
             models.UniqueConstraint(
                 fields=[
                     "ledger_account",
-                    "category",
                     "billing_period_start",
                     "billing_period_end"
                 ],
                 condition=~models.Q(
                     status=InvoiceStatus.CANCELLED
                 ),
-                name="unique_active_invoice_per_charge_per_period"
+                name="unique_active_invoice_per_period",
             )
         ]
 
@@ -766,3 +773,284 @@ class RecurringCharge(models.Model):
 
     def __str__(self):
         return f"{self.category} - {self.get_scope_display()}"
+
+class RecurringChargeUnitTypePrice(models.Model):
+
+    recurring_charge = models.ForeignKey(
+        "RecurringCharge",
+        on_delete=models.CASCADE,
+        related_name="unit_type_prices"
+    )
+
+    unit_type = models.CharField(
+        max_length=50,
+        choices=UnitType.choices
+    )
+
+    amount = models.DecimalField(
+        max_digits=12,
+        decimal_places=2
+    )
+
+    class Meta:
+        ordering = ["unit_type"]
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=["recurring_charge", "unit_type"],
+                name="unique_unit_type_price_per_charge"
+            ),
+            models.CheckConstraint(
+                condition=Q(amount__gt=0),
+                name="recurring_unit_type_price_positive"
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+
+        errors = {}
+
+        if self.amount is not None and self.amount <= 0:
+            errors["amount"] = "Amount must be greater than zero."
+
+        if self.recurring_charge_id:
+            charge = self.recurring_charge
+
+            if charge.pricing_method != charge.PricingMethod.PER_UNIT_TYPE:
+                errors["recurring_charge"] = (
+                    "Unit type prices can only be added to charges "
+                    "using per-unit-type pricing."
+                )
+
+            if self.unit_type and (
+                self.unit_type not in charge.applies_to_unit_types
+            ):
+                errors["unit_type"] = (
+                    "This unit type is not included in the recurring charge."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return (
+            f"{self.recurring_charge.category} - "
+            f"{self.get_unit_type_display()} - "
+            f"{self.amount}"
+        )
+
+class RecurringChargeGeneration(models.Model):
+
+    recurring_charge = models.ForeignKey(
+        "RecurringCharge",
+        on_delete=models.PROTECT,
+        related_name="generations",
+    )
+
+    tenancy = models.ForeignKey(
+        "tenants.Tenancy",
+        on_delete=models.PROTECT,
+        related_name="recurring_charge_generations",
+    )
+
+    invoice_line_item = models.OneToOneField(
+        "InvoiceLineItem",
+        on_delete=models.PROTECT,
+        related_name="recurring_charge_generation",
+    )
+
+    billing_period_start = models.DateField()
+    billing_period_end = models.DateField()
+
+    generated_at = models.DateTimeField(
+        default=timezone.now,
+        editable=False,
+    )
+
+    class Meta:
+        ordering = ["-generated_at"]
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=[
+                    "recurring_charge",
+                    "tenancy",
+                    "billing_period_start",
+                    "billing_period_end",
+                ],
+                name="unique_recurring_charge_generation",
+            ),
+            models.CheckConstraint(
+                condition=Q(
+                    billing_period_start__lte=models.F(
+                        "billing_period_end"
+                    )
+                ),
+                name="recurring_generation_valid_period",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+
+        errors = {}
+
+        if (
+            self.billing_period_start
+            and self.billing_period_end
+            and self.billing_period_start > self.billing_period_end
+        ):
+            errors["billing_period_end"] = (
+                "Billing period end cannot be before its start."
+            )
+
+        if self.invoice_line_item_id and self.tenancy_id:
+            line_item = self.invoice_line_item
+            invoice = line_item.invoice
+
+            if line_item.recurring_charge_id != self.recurring_charge_id:
+                errors["invoice_line_item"] = (
+                    "The invoice line item must belong to this recurring charge."
+                )
+
+            if invoice.tenancy_id != self.tenancy_id:
+                errors["invoice_line_item"] = (
+                    "The invoice must belong to the selected tenancy."
+                )
+
+            if invoice.status != invoice.Status.ISSUED:
+                errors["invoice_line_item"] = (
+                    "A generation record can only reference an issued invoice."
+                )
+
+            if (
+                invoice.billing_period_start != self.billing_period_start
+                or invoice.billing_period_end != self.billing_period_end
+            ):
+                errors["invoice_line_item"] = (
+                    "The invoice billing period must match the generation period."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return (
+            f"{self.recurring_charge.category} - "
+            f"Tenancy {self.tenancy_id} - "
+            f"{self.billing_period_start} to {self.billing_period_end}"
+        )
+
+class RecurringChargeBillingRun(models.Model):
+
+    class Status(models.TextChoices):
+        RUNNING = "RUNNING", "Running"
+        COMPLETED = "COMPLETED", "Completed"
+        COMPLETED_WITH_ERRORS = "COMPLETED_WITH_ERRORS", "Completed with errors"
+        FAILED = "FAILED", "Failed"
+
+    landlord = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="recurring_charge_billing_runs",
+    )
+
+    billing_period_start = models.DateField()
+    billing_period_end = models.DateField()
+
+    status = models.CharField(
+        max_length=30,
+        choices=Status.choices,
+        default=Status.RUNNING,
+    )
+
+    started_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="started_recurring_charge_billing_runs",
+    )
+
+    started_at = models.DateTimeField(default=timezone.now)
+    finished_at = models.DateTimeField(null=True, blank=True)
+
+    # Number of invoice groups evaluated during this run.
+    # Includes successful, skipped and failed groups.
+    groups_processed = models.PositiveIntegerField(default=0)
+
+    # Number of invoices successfully created and issued.
+    invoices_created = models.PositiveIntegerField(default=0)
+
+    # Number of recurring charge line items successfully generated.
+    charges_generated = models.PositiveIntegerField(default=0)
+
+    groups_skipped = models.PositiveIntegerField(default=0)
+    groups_failed = models.PositiveIntegerField(default=0)
+
+    error_summary = models.TextField(
+        blank=True,
+        help_text="Optional summary of errors encountered during this run.",
+    )
+
+    class Meta:
+        ordering = ["-started_at"]
+
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(
+                    billing_period_start__lte=F("billing_period_end")
+                ),
+                name="billing_run_valid_period",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(finished_at__isnull=True)
+                    | Q(finished_at__gte=F("started_at"))
+                ),
+                name="billing_run_valid_finish_time",
+            ),
+        ]
+
+        indexes = [
+            models.Index(
+                fields=["landlord", "billing_period_start"],
+                name="billing_run_period_idx",
+            ),
+            models.Index(
+                fields=["status", "started_at"],
+                name="billing_run_status_started_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+
+        errors = {}
+
+        if (
+            self.billing_period_start
+            and self.billing_period_end
+            and self.billing_period_end < self.billing_period_start
+        ):
+            errors["billing_period_end"] = (
+                "Billing period end cannot be before its start."
+            )
+
+        if self.finished_at and self.started_at:
+            if self.finished_at < self.started_at:
+                errors["finished_at"] = (
+                    "Finish time cannot be before start time."
+                )
+
+        if errors:
+            raise ValidationError(errors)
+
+    def __str__(self):
+        return (
+            f"{self.landlord} - "
+            f"{self.billing_period_start} to "
+            f"{self.billing_period_end} - "
+            f"{self.get_status_display()}"
+        )

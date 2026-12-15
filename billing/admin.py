@@ -6,6 +6,9 @@ from .models import (
     RecurringCharge, 
     InvoiceSequence,
     InvoiceLineItem,
+    RecurringChargeUnitTypePrice,
+    RecurringChargeGeneration,
+    RecurringChargeBillingRun
 )
 from core.admin_mixins import LandlordFilteredAdmin
 
@@ -17,13 +20,14 @@ class InvoiceLineItemAdmin(LandlordFilteredAdmin):
     list_display = (
         "invoice",
         "description",
+        "category",
         "quantity",
         "unit_price",
         "amount",
         "recurring_charge",
         "created_at",
     )
-    list_filter = ("invoice__category",)
+    list_filter = ("category",)
 
 @admin.register(Invoice)
 class InvoiceAdmin(LandlordFilteredAdmin):
@@ -40,7 +44,7 @@ class InvoiceAdmin(LandlordFilteredAdmin):
         "created_by",
         "is_system_generated",
     )
-    list_filter = ("category","created_by__role",)
+    list_filter = ("created_by__role",)
 
 @admin.register(Meter)
 class MeterAdmin(LandlordFilteredAdmin):
@@ -124,6 +128,108 @@ class RecurringChargeAdmin(LandlordFilteredAdmin):
         return ", ".join(
             str(unit) for unit in units
         )
+
+
+@admin.register(RecurringChargeUnitTypePrice)
+class RecurringChargeUnitTypePriceAdmin(LandlordFilteredAdmin):
+
+    landlord_lookup = "recurring_charge__landlord"
+
+    list_display = (
+        "recurring_charge",
+        "unit_type",
+        "amount",
+    )
+
+    list_filter = (
+        "unit_type",
+    )
+
+    search_fields = (
+        "recurring_charge__category",
+        "recurring_charge__landlord__username",
+    )
+
+
+@admin.register(RecurringChargeGeneration)
+class RecurringChargeGenerationAdmin(LandlordFilteredAdmin):
+
+    landlord_lookup = "recurring_charge__landlord"
+
+    list_display = (
+        "recurring_charge",
+        "tenancy",
+        "invoice_line_item",
+        "billing_period_start",
+        "billing_period_end",
+        "generated_at",
+    )
+
+    list_filter = (
+        "billing_period_start",
+        "billing_period_end",
+    )
+
+    search_fields = (
+        "recurring_charge__category",
+        "tenancy__id",
+    )
+
+    readonly_fields = (
+        "recurring_charge",
+        "tenancy",
+        "invoice_line_item",
+        "billing_period_start",
+        "billing_period_end",
+        "generated_at",
+    )
+
+
+@admin.register(RecurringChargeBillingRun)
+class RecurringChargeBillingRunAdmin(LandlordFilteredAdmin):
+
+    landlord_lookup = "landlord"
+
+    list_display = (
+        "landlord",
+        "billing_period_start",
+        "billing_period_end",
+        "status",
+        "groups_processed",
+        "invoices_created",
+        "charges_generated",
+        "groups_skipped",
+        "groups_failed",
+        "started_at",
+        "finished_at",
+        "started_by",
+    )
+
+    list_filter = (
+        "status",
+        "billing_period_start",
+        "started_at",
+    )
+
+    search_fields = (
+        "landlord__username",
+    )
+
+    readonly_fields = (
+        "landlord",
+        "billing_period_start",
+        "billing_period_end",
+        "status",
+        "started_by",
+        "started_at",
+        "finished_at",
+        "groups_processed",
+        "invoices_created",
+        "charges_generated",
+        "groups_skipped",
+        "groups_failed",
+        "error_summary",
+    )
 
 
 # only system_admin should see this model

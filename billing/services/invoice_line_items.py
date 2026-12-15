@@ -180,6 +180,7 @@ def add_invoice_line_item_service(
     *,
     invoice,
     description,
+    category,
     unit_price,
     quantity=Decimal("1.000"),
     recurring_charge=None,
@@ -203,6 +204,12 @@ def add_invoice_line_item_service(
     if invoice.status != InvoiceStatus.DRAFT:
         raise ValidationError(
             "Line items can only be added to draft invoices."
+        )
+
+    # validate category
+    if recurring_charge.category != category:
+        raise ValidationError(
+            "The recurring charge category must match the line item category."
         )
 
     # 3. Validate description.
@@ -254,6 +261,7 @@ def add_invoice_line_item_service(
     line_item = InvoiceLineItem(
         invoice=invoice,
         description=description,
+        category=category,
         quantity=quantity,
         unit_price=unit_price,
         amount=amount,
